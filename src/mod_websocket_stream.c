@@ -20,6 +20,8 @@
 #define MWS_MINIMUM_CURL_VERSION CURL_VERSION_BITS(8, 21, 0)
 #define MWS_API_SYNTAX "status [json]|reload"
 #define MWS_UUID_API_SYNTAX \
+	"<channel-uuid> start <ws-url>|" \
+	"<channel-uuid> stop [stream-id|all]|" \
 	"<channel-uuid> clear [stream-id]|" \
 	"<channel-uuid> send [stream-id|all] <json>|" \
 	"<channel-uuid> status [stream-id] [json]"
@@ -140,7 +142,7 @@
 #define MWS_DEFAULT_RECONNECT_DELAY_MS 1000
 #define MWS_MINIMUM_RECONNECT_DELAY_MS 100
 #define MWS_MAXIMUM_RECONNECT_DELAY_MS 30000
-#define MWS_USER_AGENT "mod_websocket_stream/0.0.1"
+#define MWS_USER_AGENT "mod_websocket_stream/0.0.4"
 #ifndef MWS_BUILD_ID
 #define MWS_BUILD_ID "unknown"
 #endif
@@ -323,6 +325,11 @@ struct mws_stream_s {
 	switch_size_t start_message_offset_bytes;
 	switch_bool_t start_message_frame_started;
 	switch_bool_t start_message_sent;
+	char *stop_message;
+	switch_size_t stop_message_length_bytes;
+	switch_size_t stop_message_offset_bytes;
+	switch_bool_t stop_message_frame_started;
+	switch_bool_t stop_message_sent;
 	int target_sample_rate;
 	mws_channel_to_websocket_t channel_to_websocket;
 	mws_websocket_to_channel_t websocket_to_channel;
@@ -1411,6 +1418,69 @@ done:
 		cJSON_Delete(root);
 	}
 
+	return status;
+}
+
+static switch_status_t build_stop_message(
+		mws_stream_t *stream_context,
+		const char *reason,
+		const char *hangup_cause,
+		const char *sip_hangup_disposition)
+{
+	cJSON *root = NULL;
+	char *serialized = NULL;
+	switch_status_t status = SWITCH_STATUS_FALSE;
+
+	if (stream_context->stop_message) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	root = cJSON_CreateObject();
+	if (!root ||
+			!cJSON_AddStringToObject(root, "event", "stop") ||
+			!cJSON_AddNumberToObject(root, "version", 1) ||
+			!cJSON_AddStringToObject(
+				root,
+				"stream_id",
+				stream_context->stream_id) ||
+			!cJSON_AddStringToObject(
+				root,
+				"channel_uuid",
+				stream_context->session_uuid) ||
+			!cJSON_AddStringToObject(root, "reason", reason)) {
+		goto done;
+	}
+
+	if (!strcmp(reason, "hangup") &&
+			(!cJSON_AddStringToObject(
+				root,
+				"hangup_cause",
+				hangup_cause ? hangup_cause : "") ||
+			 !cJSON_AddStringToObject(
+				root,
+				"sip_hangup_disposition",
+				sip_hangup_disposition ?
+					sip_hangup_disposition : ""))) {
+		goto done;
+	}
+
+	serialized = cJSON_PrintUnformatted(root);
+	if (!serialized ||
+			!(stream_context->stop_message = switch_core_strdup(
+				stream_context->resource_pool,
+				serialized))) {
+		goto done;
+	}
+	stream_context->stop_message_length_bytes = strlen(serialized);
+	status = SWITCH_STATUS_SUCCESS;
+
+done:
+	if (serialized) {
+		cJSON_free(serialized);
+	}
+	if (root) {
+		cJSON_Delete(root);
+	}
 	return status;
 }
 
@@ -5142,6 +5212,61 @@ static size_t worker_upload_outbound_message(
 	return upload_length_bytes;
 }
 
+static size_t worker_upload_stop_message(
+		mws_stream_t *stream_context,
+		char *data,
+		switch_size_t upload_capacity_bytes)
+{
+	switch_size_t remaining_bytes;
+	switch_size_t upload_length_bytes;
+	CURLcode result;
+
+	if (!stream_context->stop_message ||
+			!stream_context->stop_message_length_bytes ||
+			!upload_capacity_bytes) {
+		return CURL_READFUNC_ABORT;
+	}
+
+	if (!stream_context->stop_message_frame_started) {
+		result = curl_ws_start_frame(
+				stream_context->easy,
+				CURLWS_TEXT,
+				(curl_off_t) stream_context->stop_message_length_bytes);
+		if (result == CURLE_AGAIN) {
+			stream_context->upload_paused = SWITCH_TRUE;
+			return CURL_READFUNC_PAUSE;
+		}
+		if (result != CURLE_OK) {
+			stream_context->curl_result = result;
+			return CURL_READFUNC_ABORT;
+		}
+		stream_context->stop_message_frame_started = SWITCH_TRUE;
+	}
+
+	remaining_bytes = stream_context->stop_message_length_bytes -
+			stream_context->stop_message_offset_bytes;
+	upload_length_bytes = remaining_bytes < upload_capacity_bytes ?
+			remaining_bytes : upload_capacity_bytes;
+	memcpy(
+			data,
+			stream_context->stop_message +
+					stream_context->stop_message_offset_bytes,
+			upload_length_bytes);
+	stream_context->stop_message_offset_bytes += upload_length_bytes;
+
+	if (stream_context->stop_message_offset_bytes ==
+			stream_context->stop_message_length_bytes) {
+		stream_context->stop_message_frame_started = SWITCH_FALSE;
+		stream_context->stop_message_sent = SWITCH_TRUE;
+		stream_context->text_frame_sent_count++;
+		stream_context->text_byte_sent_count +=
+				stream_context->stop_message_length_bytes;
+	}
+
+	stream_context->upload_paused = SWITCH_FALSE;
+	return upload_length_bytes;
+}
+
 static size_t worker_upload_normal_close_frame(
 		mws_stream_t *stream_context,
 		char *data,
@@ -5243,6 +5368,15 @@ static size_t websocket_upload_callback(
 				(stream_context->outbound_message_frame_started ||
 				 worker_has_outbound_message(stream_context))) {
 			return worker_upload_outbound_message(
+					stream_context,
+					data,
+					upload_capacity_bytes);
+		}
+		if (stream_context->start_message_sent &&
+				!stream_context->peer_close_received &&
+				stream_context->stop_message &&
+				!stream_context->stop_message_sent) {
+			return worker_upload_stop_message(
 					stream_context,
 					data,
 					upload_capacity_bytes);
@@ -9015,9 +9149,33 @@ static switch_bool_t websocket_stream_media_bug_callback(
 
 	case SWITCH_ABC_TYPE_CLOSE:
 		{
+			switch_core_session_t *bug_session =
+					switch_core_media_bug_get_session(bug);
+			switch_channel_t *channel = bug_session ?
+					switch_core_session_get_channel(bug_session) : NULL;
+			switch_call_cause_t channel_cause = channel ?
+					switch_channel_get_cause(channel) : SWITCH_CAUSE_NONE;
+			switch_bool_t channel_hung_up = channel &&
+					(switch_channel_get_state(channel) >= CS_HANGUP ||
+					 channel_cause != SWITCH_CAUSE_NONE);
+			const char *hangup_cause = NULL;
+			const char *sip_hangup_disposition = NULL;
 			mws_stream_t *all_streams;
 			mws_stream_t *deferred_streams = NULL;
 			mws_stream_t *stream_context;
+
+			if (channel_hung_up) {
+				hangup_cause = switch_channel_get_variable(
+						channel,
+						"hangup_cause");
+				if (zstr(hangup_cause)) {
+					hangup_cause = switch_channel_cause2str(
+							channel_cause);
+				}
+				sip_hangup_disposition = switch_channel_get_variable(
+						channel,
+						"sip_hangup_disposition");
+			}
 
 			begin_cleanup_callback_producer();
 			switch_mutex_lock(channel_context->mutex);
@@ -9030,6 +9188,20 @@ static switch_bool_t websocket_stream_media_bug_callback(
 				retain_stream_resource_borrow(stream_context);
 				stream_context->deferred_cleanup_next = NULL;
 				stream_context->close_cleanup_owned = SWITCH_FALSE;
+				if (build_stop_message(
+						stream_context,
+						channel_hung_up ? "hangup" : "stopped",
+						hangup_cause,
+						sip_hangup_disposition) !=
+						SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(
+							SWITCH_CHANNEL_UUID_LOG(
+								stream_context->session_uuid),
+							SWITCH_LOG_ERROR,
+							"Could not build WebSocket stop message: "
+							"stream_id=%s\n",
+							stream_context->stream_id);
+				}
 				atomic_store_explicit(
 						&stream_context->shutdown_requested,
 						true,
@@ -9520,6 +9692,19 @@ static switch_status_t stop_registered_streams(
 			continue;
 		}
 		claimed[index] = SWITCH_TRUE;
+		if (build_stop_message(
+				stream_context,
+				"stopped",
+				NULL,
+				NULL) != SWITCH_STATUS_SUCCESS) {
+			overall_status = SWITCH_STATUS_FALSE;
+			switch_log_printf(
+					SWITCH_CHANNEL_SESSION_LOG(session),
+					SWITCH_LOG_ERROR,
+					"Could not build WebSocket stop message: "
+					"stream_id=%s\n",
+					stream_context->stream_id);
+		}
 		atomic_store_explicit(
 				&stream_context->shutdown_requested,
 				true,
@@ -9895,6 +10080,9 @@ SWITCH_STANDARD_API(uuid_websocket_stream_api)
 	uint64_t total_discarded_sample_count = 0;
 	switch_size_t cleared_stream_count = 0;
 	const char *stream_id = NULL;
+	const char *start_url = NULL;
+	switch_bool_t start_requested = SWITCH_FALSE;
+	switch_bool_t stop_requested = SWITCH_FALSE;
 	switch_bool_t status_requested = SWITCH_FALSE;
 	switch_bool_t json_requested = SWITCH_FALSE;
 	switch_bool_t valid_command = SWITCH_FALSE;
@@ -9919,7 +10107,21 @@ SWITCH_STANDARD_API(uuid_websocket_stream_api)
 			' ',
 			arguments,
 			5);
-	if (argument_count >= 2 && !zstr(arguments[0]) &&
+	if (argument_count == 3 && !zstr(arguments[0]) &&
+			!strcasecmp(arguments[1], "start") &&
+			!zstr(arguments[2])) {
+		start_requested = SWITCH_TRUE;
+		start_url = arguments[2];
+		valid_command = SWITCH_TRUE;
+	} else if (argument_count >= 2 && argument_count <= 3 &&
+			!zstr(arguments[0]) &&
+			!strcasecmp(arguments[1], "stop") &&
+			(argument_count == 2 || !zstr(arguments[2]))) {
+		stop_requested = SWITCH_TRUE;
+		stream_id = argument_count == 3 &&
+				strcasecmp(arguments[2], "all") ? arguments[2] : NULL;
+		valid_command = SWITCH_TRUE;
+	} else if (argument_count >= 2 && !zstr(arguments[0]) &&
 			!strcasecmp(arguments[1], "status")) {
 		status_requested = SWITCH_TRUE;
 		if (argument_count == 2) {
@@ -9982,6 +10184,31 @@ SWITCH_STANDARD_API(uuid_websocket_stream_api)
 		goto done;
 	}
 
+	if (start_requested) {
+		switch_channel_t *target_channel =
+				switch_core_session_get_channel(target_session);
+		const char *started_id;
+		const char *application_response;
+
+		websocket_stream_app(target_session, start_url);
+		started_id = switch_channel_get_variable(
+				target_channel,
+				MWS_LAST_STARTED_STREAM_ID_VARIABLE);
+		application_response = switch_channel_get_variable(
+				target_channel,
+				SWITCH_CURRENT_APPLICATION_RESPONSE_VARIABLE);
+		if (!zstr(started_id)) {
+			stream->write_function(stream, "+OK %s\n", started_id);
+		} else if (!zstr(application_response)) {
+			stream->write_function(stream, "%s\n", application_response);
+		} else {
+			stream->write_function(
+					stream,
+					"-ERR could not start WebSocket stream\n");
+		}
+		goto done;
+	}
+
 	if (collect_registered_streams(
 			arguments[0],
 			stream_id,
@@ -10016,6 +10243,29 @@ SWITCH_STANDARD_API(uuid_websocket_stream_api)
 						stream_id,
 						arguments[0]);
 			}
+		}
+		goto done;
+	}
+
+	if (stop_requested) {
+		switch_size_t stopped_count = 0;
+		switch_status_t stop_status = stop_registered_streams(
+				target_session,
+				stream_contexts,
+				stream_count,
+				&stopped_count);
+
+		if (stop_status == SWITCH_STATUS_SUCCESS &&
+				stopped_count == stream_count) {
+			stream->write_function(stream, "+OK\n");
+		} else {
+			stream->write_function(
+					stream,
+					"-ERR could not stop every WebSocket stream "
+					"stopped_streams=%" SWITCH_SIZE_T_FMT
+					" failed_streams=%" SWITCH_SIZE_T_FMT "\n",
+					stopped_count,
+					stream_count - stopped_count);
 		}
 		goto done;
 	}

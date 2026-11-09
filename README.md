@@ -167,6 +167,19 @@ The continuous silence supplies write-side media frames for a standalone call
 receiving audio from the WebSocket. A bridged call or another application that
 already produces write frames may not need it.
 
+An ESL controller can start the same stream on an existing live channel. The
+channel must have established media; answered channels parked in `park` or
+running `playback silence_stream://-1` are supported:
+
+```sh
+uuid_websocket_stream <channel-uuid> start <ws-url>
+```
+
+This uses the same configured and `websocket_stream_header_*` HTTP headers,
+start-message channel-variable snapshot, settings, and resource limits as the
+dialplan application. It returns `+OK <stream-id>` and sets
+`websocket_stream_last_started_id`, or returns `-ERR <reason>`.
+
 After a successful start, `websocket_stream_last_started_id` contains the new
 stream ID. Save it before starting another stream:
 
@@ -190,6 +203,18 @@ on the channel:
 ```xml
 <action application="websocket_stream_stop" data="all"/>
 ```
+
+The equivalent ESL controls stop one stream or every stream without hanging up
+the channel:
+
+```sh
+uuid_websocket_stream <channel-uuid> stop <stream-id>
+uuid_websocket_stream <channel-uuid> stop all
+```
+
+When stop returns `+OK`, the stopped stream is detached from the media bug and
+its transport is closed. A following `uuid_bridge` cannot send bridged audio to
+that WebSocket.
 
 ## WebSocket messages
 
@@ -237,6 +262,24 @@ A rejected JSON message is answered with a JSON error, for example:
 The `error` values are `invalid_message`, `invalid_event`, `reserved_event`,
 `message_too_large`, and `event_failed`.
 
+### Stop message
+
+When FreeSWITCH closes a stream, the last text frame is a versioned stop
+message, followed by the WebSocket close frame:
+
+```json
+{"event":"stop","version":1,"stream_id":"...","channel_uuid":"...","reason":"hangup","hangup_cause":"NORMAL_CLEARING","sip_hangup_disposition":"recv_bye"}
+```
+
+`reason` is `hangup` when the channel hung up and `stopped` when the API,
+dialplan application, module shutdown, or another module action stopped the
+stream. `hangup_cause` and `sip_hangup_disposition` are included only for a
+hangup and are captured from the channel at that point. No stop message is sent
+after a peer-initiated close because the socket is already closing.
+
+Close ordering is: messages already queued by `send`, the stop message, then
+the WebSocket close frame.
+
 ### Disabling API commands
 
 Set `api-commands` to `false` to keep the WebSocket server from running
@@ -268,8 +311,9 @@ channel.
 The message must be a UTF-8 JSON object of at most 4096 bytes; everything after
 the stream ID, spaces included, is sent as one text message. The module does not
 interpret it. Up to 8 messages can be queued per stream, and only while the
-stream is connected. Queued messages are sent before the module's close frame,
-so sending a message and then stopping the stream delivers the message first.
+stream is connected. Queued messages are sent before the module's stop message
+and close frame, so sending a message and then stopping the stream delivers the
+message first.
 
 Together with `mod_websocket_stream::message` events this gives a two-way JSON
 channel between the WebSocket server and an ESL application, while the module
@@ -292,6 +336,10 @@ fs_cli -x "websocket_stream status json"
 
 fs_cli -x "uuid_websocket_stream <channel-uuid> status json"
 fs_cli -x "uuid_websocket_stream <channel-uuid> status <stream-id> json"
+
+fs_cli -x "uuid_websocket_stream <channel-uuid> start <ws-url>"
+fs_cli -x "uuid_websocket_stream <channel-uuid> stop <stream-id>"
+fs_cli -x "uuid_websocket_stream <channel-uuid> stop all"
 
 fs_cli -x "uuid_websocket_stream <channel-uuid> clear"
 fs_cli -x "uuid_websocket_stream <channel-uuid> clear <stream-id>"
