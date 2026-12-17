@@ -83,7 +83,7 @@ static switch_status_t configure_playback_format(
 	publish_rate_statistics(resampler);
 
 	resampler->speex_resampler = speex_resampler_init(
-			1,
+			resampler->channels,
 			resampler->source_sample_rate,
 			playback_sample_rate,
 			SPEEX_RESAMPLER_QUALITY_DEFAULT,
@@ -173,28 +173,35 @@ static switch_status_t set_rate_adjustment(
 	return SWITCH_STATUS_SUCCESS;
 }
 
-switch_status_t mws_playback_audio_resampler_initialize(
+switch_status_t mws_playback_audio_resampler_initialize_channels(
 		mws_playback_audio_resampler_t *resampler,
 		uint8_t *source_buffer,
 		uint32_t source_capacity_bytes,
 		uint8_t *output_buffer,
 		uint32_t output_capacity_bytes,
 		uint32_t source_sample_rate,
+		uint32_t channels,
 		uint32_t minimum_playback_sample_rate,
 		uint32_t maximum_playback_sample_rate,
 		uint64_t target_queue_us,
 		uint64_t rate_update_interval_us,
 		const char *session_uuid)
 {
+	uint32_t frame_bytes;
+
 	if (!resampler || !source_buffer || !source_capacity_bytes ||
 			!output_buffer || !output_capacity_bytes ||
+			(channels != 1U && channels != 2U) ||
 			!minimum_playback_sample_rate ||
 			maximum_playback_sample_rate < minimum_playback_sample_rate ||
 			source_sample_rate < minimum_playback_sample_rate ||
 			source_sample_rate > maximum_playback_sample_rate ||
-			!target_queue_us || !rate_update_interval_us ||
-			source_capacity_bytes % sizeof(int16_t) ||
-			output_capacity_bytes % sizeof(int16_t)) {
+			!target_queue_us || !rate_update_interval_us) {
+		return SWITCH_STATUS_FALSE;
+	}
+	frame_bytes = channels * (uint32_t) sizeof(int16_t);
+	if (source_capacity_bytes % frame_bytes ||
+			output_capacity_bytes % frame_bytes) {
 		return SWITCH_STATUS_FALSE;
 	}
 
@@ -204,6 +211,7 @@ switch_status_t mws_playback_audio_resampler_initialize(
 	resampler->output_buffer = output_buffer;
 	resampler->output_capacity_bytes = output_capacity_bytes;
 	resampler->source_sample_rate = source_sample_rate;
+	resampler->channels = channels;
 	resampler->minimum_playback_sample_rate = minimum_playback_sample_rate;
 	resampler->maximum_playback_sample_rate = maximum_playback_sample_rate;
 	resampler->rate_update_interval_us = rate_update_interval_us;
@@ -222,6 +230,34 @@ switch_status_t mws_playback_audio_resampler_initialize(
 	atomic_init(&resampler->resampler_error_count, 0);
 
 	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t mws_playback_audio_resampler_initialize(
+		mws_playback_audio_resampler_t *resampler,
+		uint8_t *source_buffer,
+		uint32_t source_capacity_bytes,
+		uint8_t *output_buffer,
+		uint32_t output_capacity_bytes,
+		uint32_t source_sample_rate,
+		uint32_t minimum_playback_sample_rate,
+		uint32_t maximum_playback_sample_rate,
+		uint64_t target_queue_us,
+		uint64_t rate_update_interval_us,
+		const char *session_uuid)
+{
+	return mws_playback_audio_resampler_initialize_channels(
+			resampler,
+			source_buffer,
+			source_capacity_bytes,
+			output_buffer,
+			output_capacity_bytes,
+			source_sample_rate,
+			1U,
+			minimum_playback_sample_rate,
+			maximum_playback_sample_rate,
+			target_queue_us,
+			rate_update_interval_us,
+			session_uuid);
 }
 
 switch_status_t mws_playback_audio_resampler_update(
@@ -245,11 +281,20 @@ switch_status_t mws_playback_audio_resampler_update(
 	}
 
 	if (!playback_active) {
-		resampler->next_rate_update_at = 0;
-		mws_playback_rate_controller_reset(&resampler->rate_controller);
-		status = set_rate_adjustment(resampler, 0);
-		publish_rate_statistics(resampler);
-		return status;
+		if (resampler->next_rate_update_at ||
+				resampler->applied_rate_adjustment_ppm ||
+				resampler->rate_controller.queue_observation_count ||
+				resampler->rate_controller.adjustment_ppm ||
+				resampler->rate_controller.integral_error_us ||
+				resampler->rate_controller.filtered_queue_us !=
+					resampler->rate_controller.target_queue_us) {
+			resampler->next_rate_update_at = 0;
+			mws_playback_rate_controller_reset(&resampler->rate_controller);
+			status = set_rate_adjustment(resampler, 0);
+			publish_rate_statistics(resampler);
+			return status;
+		}
+		return SWITCH_STATUS_SUCCESS;
 	}
 
 	queued_audio_us = mws_playback_queued_duration_us(
@@ -285,23 +330,25 @@ mws_playback_audio_resampler_result_t mws_playback_audio_resampler_convert(
 		uint32_t maximum_output_bytes,
 		mws_playback_audio_resampler_output_t *output)
 {
+	uint32_t frame_bytes;
 	uint32_t source_length_bytes;
-	spx_uint32_t input_sample_count;
-	spx_uint32_t output_sample_count;
+	spx_uint32_t input_frame_count;
+	spx_uint32_t output_frame_count;
 	int error;
 
 	if (output) {
 		memset(output, 0, sizeof(*output));
 	}
 	if (!resampler || !source_audio || !output ||
-			!resampler->speex_resampler) {
+			!resampler->speex_resampler || !resampler->channels) {
 		return MWS_PLAYBACK_AUDIO_RESAMPLER_ERROR;
 	}
 
+	frame_bytes = resampler->channels * (uint32_t) sizeof(int16_t);
 	if (maximum_output_bytes > resampler->output_capacity_bytes) {
 		maximum_output_bytes = resampler->output_capacity_bytes;
 	}
-	maximum_output_bytes -= maximum_output_bytes % sizeof(int16_t);
+	maximum_output_bytes -= maximum_output_bytes % frame_bytes;
 	if (!maximum_output_bytes) {
 		return MWS_PLAYBACK_AUDIO_RESAMPLER_EMPTY;
 	}
@@ -310,19 +357,29 @@ mws_playback_audio_resampler_result_t mws_playback_audio_resampler_convert(
 			source_audio,
 			resampler->source_buffer,
 			resampler->source_capacity_bytes);
+	source_length_bytes -= source_length_bytes % frame_bytes;
 	if (!source_length_bytes) {
 		return MWS_PLAYBACK_AUDIO_RESAMPLER_EMPTY;
 	}
 
-	input_sample_count = source_length_bytes / sizeof(int16_t);
-	output_sample_count = maximum_output_bytes / sizeof(int16_t);
-	error = speex_resampler_process_int(
-			resampler->speex_resampler,
-			0,
-			(const spx_int16_t *) resampler->source_buffer,
-			&input_sample_count,
-			(spx_int16_t *) resampler->output_buffer,
-			&output_sample_count);
+	input_frame_count = source_length_bytes / frame_bytes;
+	output_frame_count = maximum_output_bytes / frame_bytes;
+	if (resampler->channels == 1U) {
+		error = speex_resampler_process_int(
+				resampler->speex_resampler,
+				0,
+				(const spx_int16_t *) resampler->source_buffer,
+				&input_frame_count,
+				(spx_int16_t *) resampler->output_buffer,
+				&output_frame_count);
+	} else {
+		error = speex_resampler_process_interleaved_int(
+				resampler->speex_resampler,
+				(const spx_int16_t *) resampler->source_buffer,
+				&input_frame_count,
+				(spx_int16_t *) resampler->output_buffer,
+				&output_frame_count);
+	}
 	if (error != RESAMPLER_ERR_SUCCESS) {
 		atomic_fetch_add_explicit(
 				&resampler->resampler_error_count,
@@ -339,8 +396,8 @@ mws_playback_audio_resampler_result_t mws_playback_audio_resampler_convert(
 	}
 
 	output->data = resampler->output_buffer;
-	output->length_bytes = output_sample_count * sizeof(int16_t);
-	output->consumed_source_bytes = input_sample_count * sizeof(int16_t);
+	output->length_bytes = output_frame_count * frame_bytes;
+	output->consumed_source_bytes = input_frame_count * frame_bytes;
 	return output->length_bytes || output->consumed_source_bytes ?
 			MWS_PLAYBACK_AUDIO_RESAMPLER_OUTPUT :
 			MWS_PLAYBACK_AUDIO_RESAMPLER_EMPTY;

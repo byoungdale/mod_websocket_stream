@@ -30,6 +30,10 @@ bool mws_websocket_text_is_valid_utf8(
 {
 	size_t offset = 0;
 
+	if (data_length && !data) {
+		return false;
+	}
+
 	while (offset < data_length) {
 		uint8_t first = data[offset++];
 
@@ -93,7 +97,7 @@ bool mws_websocket_close_payload_is_valid(
 	if (!payload_length) {
 		return true;
 	}
-	if (payload_length == 1) {
+	if (!payload || payload_length == 1) {
 		return false;
 	}
 

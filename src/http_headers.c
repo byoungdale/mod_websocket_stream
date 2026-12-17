@@ -88,7 +88,19 @@ bool mws_http_header_name_is_valid(const char *name)
 
 bool mws_http_header_value_is_valid(const char *value)
 {
-	return value && !strchr(value, '\r') && !strchr(value, '\n');
+	const unsigned char *character;
+
+	if (!value) {
+		return false;
+	}
+	for (character = (const unsigned char *) value; *character; character++) {
+		if ((*character < 0x20 && *character != '\t') ||
+				*character == 0x7f) {
+			return false;
+		}
+	}
+
+	return true;
 }
 
 mws_http_header_set_result_t mws_http_headers_set(
@@ -119,7 +131,7 @@ mws_http_header_set_result_t mws_http_headers_set_limited(
 	mws_http_header_t *matching_header = NULL;
 	mws_http_header_t **tail = headers;
 	uint32_t count = 0;
-	size_t current_total = 0;
+	size_t unchanged_bytes = 0;
 	size_t name_bytes;
 	size_t value_bytes;
 	size_t new_header_bytes;
@@ -147,32 +159,34 @@ mws_http_header_set_result_t mws_http_headers_set_limited(
 	new_header_bytes = encoded_header_bytes(name_bytes, value_bytes);
 
 	for (header = *headers; header; header = header->next) {
-		size_t old_header_bytes = encoded_header_bytes(
-				strlen(header->name),
-				strlen(header->value));
-
-		if (current_total > maximum_total_bytes ||
-				old_header_bytes > maximum_total_bytes - current_total) {
-			return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
-		}
-		current_total += old_header_bytes;
 		count++;
-		if (header_names_are_equal(header->name, name)) {
+		if (!matching_header && header_names_are_equal(header->name, name)) {
 			matching_header = header;
+		} else {
+			size_t existing_name_bytes = strlen(header->name);
+			size_t existing_value_bytes = strlen(header->value);
+			size_t existing_header_bytes;
+
+			if (existing_name_bytes > SIZE_MAX - 4 ||
+					existing_value_bytes > SIZE_MAX - existing_name_bytes - 4) {
+				return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
+			}
+			existing_header_bytes = encoded_header_bytes(
+					existing_name_bytes,
+					existing_value_bytes);
+			if (existing_header_bytes > maximum_total_bytes ||
+					unchanged_bytes > maximum_total_bytes - existing_header_bytes) {
+				return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
+			}
+			unchanged_bytes += existing_header_bytes;
 		}
 		tail = &header->next;
 	}
-	if (matching_header) {
-		size_t old_header_bytes = encoded_header_bytes(
-				strlen(matching_header->name),
-				strlen(matching_header->value));
-		size_t unchanged_bytes = current_total - old_header_bytes;
-
-		if (new_header_bytes > maximum_total_bytes - unchanged_bytes) {
-			return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
-		}
-	} else if (count >= maximum_count ||
-			new_header_bytes > maximum_total_bytes - current_total) {
+	if (!matching_header && count >= maximum_count) {
+		return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
+	}
+	if (new_header_bytes > maximum_total_bytes ||
+			unchanged_bytes > maximum_total_bytes - new_header_bytes) {
 		return MWS_HTTP_HEADER_SET_LIMIT_EXCEEDED;
 	}
 

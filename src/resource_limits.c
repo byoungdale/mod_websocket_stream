@@ -1,7 +1,5 @@
 #include "resource_limits.h"
 
-#include <assert.h>
-
 size_t mws_bounded_string_length(const char *value, size_t maximum_bytes)
 {
 	size_t length = 0;
@@ -42,8 +40,9 @@ mws_admission_result_t mws_stream_admission_reserve(
 		uint32_t global_limit,
 		uint32_t channel_limit)
 {
-	assert(global_count);
-	assert(channel_count);
+	if (!global_count || !channel_count) {
+		return MWS_ADMISSION_GLOBAL_LIMIT;
+	}
 
 	if (*global_count >= global_limit) {
 		return MWS_ADMISSION_GLOBAL_LIMIT;
@@ -61,8 +60,10 @@ void mws_stream_admission_release(
 		uint32_t *global_count,
 		uint32_t *channel_count)
 {
-	assert(global_count && *global_count > 0);
-	assert(channel_count && *channel_count > 0);
-	(*global_count)--;
-	(*channel_count)--;
+	if (global_count && *global_count > 0) {
+		(*global_count)--;
+	}
+	if (channel_count && *channel_count > 0) {
+		(*channel_count)--;
+	}
 }

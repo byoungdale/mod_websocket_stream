@@ -1,9 +1,22 @@
 <configuration name="websocket_stream.conf" description="WebSocket Stream">
   <settings>
     <!--
-      WebSocket PCM sample rate in Hz. Any integer from 8000 through 48000 is
-      accepted. Default: 16000.
+      WebSocket audio encoding, sample rates, and inbound channel count:
+        encoding: l16 (s16le), mulaw (PCMU), or alaw (PCMA). Default: l16.
+          G.711 encodings (mulaw/alaw) default sample-rate to 8000 Hz when
+          sample-rate is not explicitly set.
+        sample-rate: Shared default rate in Hz (8000-48000). Default: 16000.
+        outbound-sample-rate: Optional channel-to-WebSocket rate (0 inherits
+          sample-rate). Default: 0.
+        inbound-sample-rate: Optional WebSocket-to-channel rate (0 inherits
+          sample-rate). Default: 0.
+        inbound-channels: Inbound playback channels: 1 (mono) or 2 (stereo).
+          Default: 1.
+      <param name="encoding" value="l16"/>
       <param name="sample-rate" value="16000"/>
+      <param name="outbound-sample-rate" value="0"/>
+      <param name="inbound-sample-rate" value="0"/>
+      <param name="inbound-channels" value="1"/>
     -->
 
     <!--
@@ -15,11 +28,20 @@
     -->
 
     <!--
+      FreeSWITCH API commands received over WebSockets execute on a dedicated
+      worker thread pool so slow commands do not block audio transport or each
+      other. Accepts 1 through 16. This setting takes effect when the module is
+      loaded, not on config reload. Default: 2.
+      <param name="api-command-workers" value="2"/>
+    -->
+
+    <!--
       Audio FreeSWITCH sends to the WebSocket:
         read   = audio arriving from the attached channel's remote side
         write  = audio leaving FreeSWITCH toward that remote side
         mixed  = read and write audio combined into mono
         stereo = two-channel PCM: read on the left, write on the right
+        none   = disable channel-to-WebSocket audio capture (no capture buffers)
       Default: read.
       <param name="channel-to-websocket" value="read"/>
     -->
@@ -29,8 +51,47 @@
         write = send it toward the channel's remote device or service
         read  = treat it as arriving from that remote side, so a bridge,
                 conference, or other FreeSWITCH application receives it
+        none  = disable WebSocket-to-channel playback (no playback buffers)
       Default: write.
       <param name="websocket-to-channel" value="write"/>
+    -->
+
+    <!--
+      Playback buffering, overflow handling, short-utterance flush, and mixing:
+        playback-buffer-ms: Maximum inbound playback source queue duration
+          (200-120000 ms, dynamically chunked in 4 KB blocks; default: 30000).
+        playback-overflow-policy: drop_oldest or drop_newest when
+          playback-buffer-ms is exceeded (default: drop_oldest).
+        playback-flush-idle-ms: Flush buffered audio shorter than the 60 ms
+          start threshold after this idle gap; 0 disables (default: 50).
+        websocket-to-channel-mode: mix, replace, or duck existing channel audio
+          when playing WebSocket audio (default: mix).
+        playback-duck-db: Attenuation in dB (-60 to 0) applied to existing
+          channel audio in duck mode (default: -12).
+      <param name="playback-buffer-ms" value="30000"/>
+      <param name="playback-overflow-policy" value="drop_oldest"/>
+      <param name="playback-flush-idle-ms" value="50"/>
+      <param name="websocket-to-channel-mode" value="mix"/>
+      <param name="playback-duck-db" value="-12"/>
+    -->
+
+    <!--
+      Per-stream overrides can be supplied with FreeSWITCH bracket syntax:
+        {sample_rate=24000,reconnect_attempts=0,websocket_stream_header_X-Role=agent}wss://...
+      or with websocket_stream_<key> channel variables. Precedence:
+        bracket {key=val} > websocket_stream_<key> channel variable > XML default.
+      Supported keys: sample_rate, outbound_sample_rate, inbound_sample_rate,
+      encoding, inbound_channels, channel_to_websocket, websocket_to_channel,
+      playback_buffer_ms, playback_overflow_policy, playback_flush_idle_ms,
+      websocket_to_channel_mode, playback_duck_db,
+      reconnect_attempts, reconnect_delay_ms, connect_timeout_ms, tcp_keepalive,
+      ping_interval_ms, pong_timeout_ms, statistics_interval_ms, api_commands
+      (can only narrow when XML api-commands is false), forward_dtmf,
+      redact_url_query (can only narrow when XML redact-url-query is true),
+      require_tls (can only narrow when XML require-tls is true),
+      tls_ca_file, tls_ca_path, tls_client_cert, tls_client_key, proxy
+      (non-empty custom proxy overrides are rejected when global allowed-hosts
+      is configured), and websocket_stream_header_<Name> (scoped to that stream).
     -->
 
     <!--
@@ -41,6 +102,21 @@
       Defaults: 5 attempts and a 1000 ms initial delay.
       <param name="reconnect-attempts" value="5"/>
       <param name="reconnect-delay-ms" value="1000"/>
+    -->
+
+    <!--
+      Connection timeout and dead-peer liveness detection.
+      connect-timeout-ms: WebSocket handshake/connect timeout (100-60000 ms).
+      tcp-keepalive: OS TCP keepalive probes (idle=30s, interval=10s).
+      ping-interval-ms: WebSocket PING interval when idle (0-300000 ms;
+        0 disables application-level PING frames).
+      pong-timeout-ms: Fail the connection if no PONG or inbound frame arrives
+        within this window after a PING (500-60000 ms).
+      Defaults: 5000 ms, true, 0 ms, 10000 ms.
+      <param name="connect-timeout-ms" value="5000"/>
+      <param name="tcp-keepalive" value="true"/>
+      <param name="ping-interval-ms" value="0"/>
+      <param name="pong-timeout-ms" value="10000"/>
     -->
 
     <!--
@@ -71,6 +147,40 @@
       variable websocket_stream_api_commands=false disables them per call.
       Default: true.
       <param name="api-commands" value="true"/>
+    -->
+    <!--
+      Forward received caller DTMF digits directly over the WebSocket as
+      {"event":"dtmf","stream_id":"...","digit":"<d>","duration":<ms>} JSON
+      text frames. Default: false.
+      <param name="forward-dtmf" value="false"/>
+    -->
+
+    <!--
+      Optional TLS trust store, mTLS client credentials, and outbound proxy
+      controls. Set proxy to "" or "none" to explicitly disable environment
+      http_proxy/all_proxy inheritance.
+      <param name="tls-ca-file" value=""/>
+      <param name="tls-ca-path" value=""/>
+      <param name="tls-client-cert" value=""/>
+      <param name="tls-client-key" value=""/>
+      <param name="proxy" value=""/>
+    -->
+
+    <!--
+      Optional URL redaction and security policy controls (all permissive by
+      default):
+        redact-url-query: Strip query strings, fragments, and userinfo from
+          status output and error events (protects pre-signed URLs like AWS
+          SigV4). Default: false.
+        require-tls: Reject ws:// URLs at start time and restrict libcurl to
+          wss:// only. Default: false.
+        allowed-hosts: Optional comma-separated allowlist of exact hostnames,
+          wildcard subdomains (*.example.com), IP literals, or IPv4/IPv6 CIDRs.
+          Global XML policy only (cannot be widened per stream). Empty allows
+          all hosts. Default: "".
+      <param name="redact-url-query" value="false"/>
+      <param name="require-tls" value="false"/>
+      <param name="allowed-hosts" value=""/>
     -->
   </settings>
 
