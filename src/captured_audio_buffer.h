@@ -23,9 +23,16 @@ typedef struct {
 	switch_size_t fallback_length_bytes;
 	uint32_t fallback_sample_rate;
 	uint32_t fallback_channels;
-	switch_atomic_t fallback_ready;
+	_Atomic uint32_t fallback_ready;
 	uint32_t ring_duration_ms;
 	uint32_t chunk_duration_ms;
+	_Atomic uint64_t published_ring_sequence;
+	_Atomic switch_size_t published_ring_used_bytes;
+	_Atomic switch_size_t published_ring_capacity_bytes;
+	_Atomic uint32_t published_sample_rate;
+	_Atomic uint32_t published_channels;
+	_Atomic uint64_t published_format_generation;
+	_Atomic switch_size_t published_fallback_queued_bytes;
 	_Atomic uint64_t drop_event_count;
 	_Atomic uint64_t dropped_byte_count;
 	_Atomic uint64_t invalid_frame_count;

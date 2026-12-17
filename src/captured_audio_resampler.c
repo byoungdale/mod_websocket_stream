@@ -1,6 +1,9 @@
 #include "captured_audio_resampler.h"
 
+#include <limits.h>
 #include <string.h>
+
+#define MWS_CAPTURED_AUDIO_SNAPSHOT_READ_ATTEMPTS 8U
 
 static void publish_source_format(
 		mws_captured_audio_resampler_t *resampler)
@@ -8,7 +11,8 @@ static void publish_source_format(
 	atomic_fetch_add_explicit(
 			&resampler->published_source_format_sequence,
 			1,
-			memory_order_acq_rel);
+			memory_order_relaxed);
+	atomic_thread_fence(memory_order_release);
 	atomic_store_explicit(
 			&resampler->published_source_sample_rate,
 			resampler->source_sample_rate,
@@ -35,7 +39,9 @@ static switch_status_t configure_source_format(
 {
 	switch_bool_t format_changed;
 	switch_size_t pcm_frame_size_bytes;
+	switch_size_t input_sample_frame_capacity_size;
 	uint32_t input_sample_frame_capacity;
+	switch_audio_resampler_t *new_resampler = NULL;
 
 	format_changed = resampler->source_format_generation != format_generation ||
 			resampler->source_sample_rate != source_sample_rate ||
@@ -65,6 +71,53 @@ static switch_status_t configure_source_format(
 		return SWITCH_STATUS_FALSE;
 	}
 
+	if (source_sample_rate != resampler->target_sample_rate) {
+		pcm_frame_size_bytes = source_channels * sizeof(int16_t);
+		input_sample_frame_capacity_size =
+				resampler->source_capacity_bytes / pcm_frame_size_bytes;
+		if (!input_sample_frame_capacity_size ||
+				input_sample_frame_capacity_size > UINT32_MAX) {
+			atomic_fetch_add_explicit(
+					&resampler->resampler_error_count,
+					1,
+					memory_order_relaxed);
+			return SWITCH_STATUS_FALSE;
+		}
+		input_sample_frame_capacity =
+				(uint32_t) input_sample_frame_capacity_size;
+
+		if (switch_resample_create(
+					&new_resampler,
+					source_sample_rate,
+					resampler->target_sample_rate,
+					input_sample_frame_capacity,
+					SWITCH_RESAMPLE_QUALITY,
+					source_channels) != SWITCH_STATUS_SUCCESS) {
+			atomic_fetch_add_explicit(
+					&resampler->resampler_error_count,
+					1,
+					memory_order_relaxed);
+			if (new_resampler) {
+				switch_resample_destroy(&new_resampler);
+			}
+			switch_log_printf(
+					SWITCH_CHANNEL_LOG,
+					SWITCH_LOG_ERROR,
+					"Could not create PCM resampler: uuid=%s "
+					"source_rate_hz=%u target_rate_hz=%u channels=%u\n",
+					resampler->session_uuid ? resampler->session_uuid : "unknown",
+					source_sample_rate,
+					resampler->target_sample_rate,
+					source_channels);
+			return SWITCH_STATUS_FALSE;
+		}
+
+		atomic_fetch_add_explicit(
+				&resampler->resampler_create_count,
+				1,
+				memory_order_relaxed);
+	}
+
 	if (format_changed && resampler->source_format_generation) {
 		atomic_fetch_add_explicit(
 				&resampler->source_format_change_count,
@@ -75,51 +128,11 @@ static switch_status_t configure_source_format(
 	if (resampler->freeswitch_resampler) {
 		switch_resample_destroy(&resampler->freeswitch_resampler);
 	}
-
+	resampler->freeswitch_resampler = new_resampler;
 	resampler->source_format_generation = format_generation;
 	resampler->source_sample_rate = source_sample_rate;
 	resampler->source_channels = source_channels;
 	publish_source_format(resampler);
-
-	if (source_sample_rate == resampler->target_sample_rate) {
-		return SWITCH_STATUS_SUCCESS;
-	}
-
-	pcm_frame_size_bytes = source_channels * sizeof(int16_t);
-	input_sample_frame_capacity = (uint32_t) (
-			resampler->source_capacity_bytes / pcm_frame_size_bytes);
-
-	if (!input_sample_frame_capacity ||
-			switch_resample_create(
-					&resampler->freeswitch_resampler,
-					source_sample_rate,
-					resampler->target_sample_rate,
-					input_sample_frame_capacity,
-					SWITCH_RESAMPLE_QUALITY,
-					source_channels) != SWITCH_STATUS_SUCCESS) {
-		atomic_fetch_add_explicit(
-				&resampler->resampler_error_count,
-				1,
-				memory_order_relaxed);
-		if (resampler->freeswitch_resampler) {
-			switch_resample_destroy(&resampler->freeswitch_resampler);
-		}
-		switch_log_printf(
-				SWITCH_CHANNEL_LOG,
-				SWITCH_LOG_ERROR,
-				"Could not create PCM resampler: uuid=%s "
-				"source_rate_hz=%u target_rate_hz=%u channels=%u\n",
-				resampler->session_uuid ? resampler->session_uuid : "unknown",
-				source_sample_rate,
-				resampler->target_sample_rate,
-				source_channels);
-		return SWITCH_STATUS_FALSE;
-	}
-
-	atomic_fetch_add_explicit(
-			&resampler->resampler_create_count,
-			1,
-			memory_order_relaxed);
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -193,8 +206,17 @@ static switch_status_t stage_target_audio(
 				source_length_bytes);
 		target_length_bytes = source_length_bytes;
 	} else {
-		input_sample_frames = (uint32_t) (
-				source_length_bytes / pcm_frame_size_bytes);
+		switch_size_t input_sample_frames_size =
+				source_length_bytes / pcm_frame_size_bytes;
+
+		if (input_sample_frames_size > UINT32_MAX) {
+			atomic_fetch_add_explicit(
+					&resampler->resampler_error_count,
+					1,
+					memory_order_relaxed);
+			goto processing_failed;
+		}
+		input_sample_frames = (uint32_t) input_sample_frames_size;
 		output_sample_frames = switch_resample_process(
 				resampler->freeswitch_resampler,
 				(int16_t *) resampler->source_buffer,
@@ -393,15 +415,18 @@ void mws_captured_audio_resampler_snapshot(
 		const mws_captured_audio_resampler_t *resampler,
 		mws_captured_audio_resampler_statistics_t *statistics)
 {
+	uint32_t attempt;
 	uint64_t sequence_before;
 	uint64_t sequence_after;
+	switch_bool_t format_consistent = SWITCH_FALSE;
 
 	if (!resampler || !statistics) {
 		return;
 	}
 
 	memset(statistics, 0, sizeof(*statistics));
-	for (;;) {
+	for (attempt = 0; attempt < MWS_CAPTURED_AUDIO_SNAPSHOT_READ_ATTEMPTS;
+			attempt++) {
 		sequence_before = atomic_load_explicit(
 				&resampler->published_source_format_sequence,
 				memory_order_acquire);
@@ -417,12 +442,19 @@ void mws_captured_audio_resampler_snapshot(
 		statistics->source_channels = atomic_load_explicit(
 				&resampler->published_source_channels,
 				memory_order_relaxed);
+		atomic_thread_fence(memory_order_acquire);
 		sequence_after = atomic_load_explicit(
 				&resampler->published_source_format_sequence,
-				memory_order_acquire);
+				memory_order_relaxed);
 		if (sequence_before == sequence_after) {
+			format_consistent = SWITCH_TRUE;
 			break;
 		}
+	}
+	if (!format_consistent) {
+		statistics->source_format_generation = 0;
+		statistics->source_sample_rate = 0;
+		statistics->source_channels = 0;
 	}
 	statistics->source_format_changes = atomic_load_explicit(
 			&resampler->source_format_change_count,

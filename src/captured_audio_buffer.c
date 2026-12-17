@@ -2,6 +2,41 @@
 
 #include <string.h>
 
+#define MWS_CAPTURED_AUDIO_BUFFER_SNAPSHOT_ATTEMPTS 8U
+
+static void publish_ring_state_locked(mws_captured_audio_buffer_t *buffer)
+{
+	atomic_fetch_add_explicit(
+			&buffer->published_ring_sequence,
+			1,
+			memory_order_seq_cst);
+	atomic_thread_fence(memory_order_seq_cst);
+	atomic_store_explicit(
+			&buffer->published_ring_used_bytes,
+			buffer->ring_used_bytes,
+			memory_order_seq_cst);
+	atomic_store_explicit(
+			&buffer->published_ring_capacity_bytes,
+			buffer->ring_capacity_bytes,
+			memory_order_relaxed);
+	atomic_store_explicit(
+			&buffer->published_sample_rate,
+			buffer->sample_rate,
+			memory_order_relaxed);
+	atomic_store_explicit(
+			&buffer->published_channels,
+			buffer->channels,
+			memory_order_relaxed);
+	atomic_store_explicit(
+			&buffer->published_format_generation,
+			buffer->format_generation,
+			memory_order_relaxed);
+	atomic_fetch_add_explicit(
+			&buffer->published_ring_sequence,
+			1,
+			memory_order_seq_cst);
+}
+
 static switch_size_t calculate_pcm_capacity_bytes(
 		uint32_t sample_rate,
 		uint32_t channels,
@@ -130,7 +165,7 @@ static void store_fallback_chunk(
 		write_length = chunk_capacity_bytes;
 	}
 
-	if (switch_atomic_read(&buffer->fallback_ready)) {
+	if (atomic_load_explicit(&buffer->fallback_ready, memory_order_acquire)) {
 		dropped_bytes += buffer->fallback_length_bytes;
 		atomic_fetch_add_explicit(
 				&buffer->fallback_overwrite_count,
@@ -150,7 +185,11 @@ static void store_fallback_chunk(
 			&buffer->fallback_store_count,
 			1,
 			memory_order_relaxed);
-	switch_atomic_set(&buffer->fallback_ready, 1);
+	atomic_store_explicit(
+			&buffer->published_fallback_queued_bytes,
+			write_length,
+			memory_order_release);
+	atomic_store_explicit(&buffer->fallback_ready, 1, memory_order_seq_cst);
 
 	record_drop(buffer, dropped_bytes);
 	switch_mutex_unlock(buffer->fallback_mutex);
@@ -173,7 +212,7 @@ static switch_size_t take_fallback_chunk(
 		return 0;
 	}
 
-	if (!switch_atomic_read(&buffer->fallback_ready)) {
+	if (!atomic_load_explicit(&buffer->fallback_ready, memory_order_acquire)) {
 		switch_mutex_unlock(buffer->fallback_mutex);
 		return 0;
 	}
@@ -192,13 +231,32 @@ static switch_size_t take_fallback_chunk(
 	if (!data_length || data_length > data_capacity ||
 			!ring_capacity_bytes || ring_capacity_bytes >
 			buffer->ring_allocation_bytes) {
+		stale_bytes = buffer->ring_used_bytes;
+		buffer->ring_read_offset_bytes = 0;
+		buffer->ring_write_offset_bytes = 0;
+		buffer->ring_used_bytes = 0;
+		publish_ring_state_locked(buffer);
+		switch_mutex_unlock(buffer->ring_mutex);
+
+		if (stale_bytes) {
+			atomic_fetch_add_explicit(
+					&buffer->stale_ring_discarded_byte_count,
+					stale_bytes,
+					memory_order_relaxed);
+		}
 		atomic_fetch_add_explicit(
 				&buffer->fallback_abandoned_byte_count,
 				data_length,
 				memory_order_relaxed);
 		buffer->fallback_length_bytes = 0;
-		switch_atomic_set(&buffer->fallback_ready, 0);
-		switch_mutex_unlock(buffer->ring_mutex);
+		atomic_store_explicit(
+				&buffer->published_fallback_queued_bytes,
+				0,
+				memory_order_release);
+		atomic_store_explicit(
+				&buffer->fallback_ready,
+				0,
+				memory_order_release);
 		switch_mutex_unlock(buffer->fallback_mutex);
 		return 0;
 	}
@@ -216,18 +274,28 @@ static switch_size_t take_fallback_chunk(
 		buffer->format_generation++;
 	}
 
-	memcpy(data, buffer->fallback_storage, data_length);
+	publish_ring_state_locked(buffer);
 	*format_generation = buffer->format_generation;
 	*sample_rate = buffer->sample_rate;
 	*channels = buffer->channels;
-	buffer->fallback_length_bytes = 0;
-	atomic_fetch_add_explicit(
-			&buffer->stale_ring_discarded_byte_count,
-			stale_bytes,
-			memory_order_relaxed);
-	switch_atomic_set(&buffer->fallback_ready, 0);
-
 	switch_mutex_unlock(buffer->ring_mutex);
+
+	memcpy(data, buffer->fallback_storage, data_length);
+	buffer->fallback_length_bytes = 0;
+	if (stale_bytes) {
+		atomic_fetch_add_explicit(
+				&buffer->stale_ring_discarded_byte_count,
+				stale_bytes,
+				memory_order_relaxed);
+	}
+	atomic_store_explicit(
+			&buffer->published_fallback_queued_bytes,
+			0,
+			memory_order_release);
+	atomic_store_explicit(
+			&buffer->fallback_ready,
+			0,
+			memory_order_release);
 	switch_mutex_unlock(buffer->fallback_mutex);
 
 	return data_length;
@@ -266,7 +334,14 @@ switch_status_t mws_captured_audio_buffer_initialize(
 	buffer->fallback_capacity_bytes = fallback_capacity_bytes;
 	buffer->ring_duration_ms = ring_duration_ms;
 	buffer->chunk_duration_ms = chunk_duration_ms;
-	switch_atomic_set(&buffer->fallback_ready, 0);
+	atomic_init(&buffer->fallback_ready, 0);
+	atomic_init(&buffer->published_ring_sequence, 0);
+	atomic_init(&buffer->published_ring_used_bytes, 0);
+	atomic_init(&buffer->published_ring_capacity_bytes, initial_ring_capacity_bytes);
+	atomic_init(&buffer->published_sample_rate, initial_sample_rate);
+	atomic_init(&buffer->published_channels, initial_channels);
+	atomic_init(&buffer->published_format_generation, 1);
+	atomic_init(&buffer->published_fallback_queued_bytes, 0);
 	atomic_init(&buffer->drop_event_count, 0);
 	atomic_init(&buffer->dropped_byte_count, 0);
 	atomic_init(&buffer->invalid_frame_count, 0);
@@ -327,7 +402,7 @@ void mws_captured_audio_buffer_write(
 		return;
 	}
 
-	if (switch_atomic_read(&buffer->fallback_ready)) {
+	if (atomic_load_explicit(&buffer->fallback_ready, memory_order_acquire)) {
 		store_fallback_chunk(
 				buffer,
 				write_data,
@@ -381,6 +456,7 @@ void mws_captured_audio_buffer_write(
 	}
 
 	write_ring(buffer, write_data, write_length);
+	publish_ring_state_locked(buffer);
 	record_drop(buffer, dropped_bytes);
 	switch_mutex_unlock(buffer->ring_mutex);
 }
@@ -405,7 +481,7 @@ switch_size_t mws_captured_audio_buffer_read(
 		return 0;
 	}
 
-	if (switch_atomic_read(&buffer->fallback_ready)) {
+	if (atomic_load_explicit(&buffer->fallback_ready, memory_order_acquire)) {
 		fallback_chunk_length = take_fallback_chunk(
 				buffer,
 				data,
@@ -414,7 +490,9 @@ switch_size_t mws_captured_audio_buffer_read(
 				sample_rate,
 				channels);
 		if (fallback_chunk_length ||
-				switch_atomic_read(&buffer->fallback_ready)) {
+				atomic_load_explicit(
+						&buffer->fallback_ready,
+						memory_order_acquire)) {
 			return fallback_chunk_length;
 		}
 	}
@@ -428,6 +506,10 @@ switch_size_t mws_captured_audio_buffer_read(
 			buffer->sample_rate,
 			buffer->channels,
 			buffer->chunk_duration_ms);
+	if (!pcm_frame_size || !chunk_capacity_bytes) {
+		switch_mutex_unlock(buffer->ring_mutex);
+		return 0;
+	}
 	data_length = buffer->ring_used_bytes;
 	if (data_length > data_capacity) {
 		data_length = data_capacity;
@@ -462,6 +544,7 @@ switch_size_t mws_captured_audio_buffer_read(
 	}
 
 	discard_oldest_ring_bytes(buffer, data_length);
+	publish_ring_state_locked(buffer);
 	*format_generation = buffer->format_generation;
 	*sample_rate = buffer->sample_rate;
 	*channels = buffer->channels;
@@ -473,22 +556,16 @@ switch_size_t mws_captured_audio_buffer_read(
 switch_bool_t mws_captured_audio_buffer_has_data(
 		mws_captured_audio_buffer_t *buffer)
 {
-	switch_bool_t available;
-
 	if (!buffer) {
 		return SWITCH_FALSE;
 	}
-	if (switch_atomic_read(&buffer->fallback_ready)) {
+	if (atomic_load_explicit(&buffer->fallback_ready, memory_order_seq_cst)) {
 		return SWITCH_TRUE;
 	}
-	if (switch_mutex_trylock(buffer->ring_mutex) != SWITCH_STATUS_SUCCESS) {
-		return SWITCH_FALSE;
-	}
 
-	available = buffer->ring_used_bytes ? SWITCH_TRUE : SWITCH_FALSE;
-	switch_mutex_unlock(buffer->ring_mutex);
-
-	return available;
+	return atomic_load_explicit(
+			&buffer->published_ring_used_bytes,
+			memory_order_seq_cst) ? SWITCH_TRUE : SWITCH_FALSE;
 }
 
 switch_size_t mws_captured_audio_buffer_discard_ring(
@@ -505,6 +582,7 @@ switch_size_t mws_captured_audio_buffer_discard_ring(
 	buffer->ring_read_offset_bytes = 0;
 	buffer->ring_write_offset_bytes = 0;
 	buffer->ring_used_bytes = 0;
+	publish_ring_state_locked(buffer);
 	switch_mutex_unlock(buffer->ring_mutex);
 	record_drop(buffer, discarded_bytes);
 
@@ -519,14 +597,18 @@ void mws_captured_audio_buffer_discard_fallback(
 	}
 
 	switch_mutex_lock(buffer->fallback_mutex);
-	if (switch_atomic_read(&buffer->fallback_ready)) {
+	if (atomic_load_explicit(&buffer->fallback_ready, memory_order_acquire)) {
 		atomic_fetch_add_explicit(
 				&buffer->fallback_abandoned_byte_count,
 				buffer->fallback_length_bytes,
 				memory_order_relaxed);
 	}
 	buffer->fallback_length_bytes = 0;
-	switch_atomic_set(&buffer->fallback_ready, 0);
+	atomic_store_explicit(
+			&buffer->published_fallback_queued_bytes,
+			0,
+			memory_order_release);
+	atomic_store_explicit(&buffer->fallback_ready, 0, memory_order_release);
 	switch_mutex_unlock(buffer->fallback_mutex);
 }
 
@@ -545,24 +627,81 @@ void mws_captured_audio_buffer_snapshot(
 		mws_captured_audio_buffer_t *buffer,
 		mws_captured_audio_buffer_statistics_t *statistics)
 {
+	uint32_t attempt;
+	uint64_t sequence_before;
+	uint64_t sequence_after;
+	switch_size_t queued_bytes = 0;
+	switch_size_t capacity_bytes = 0;
+	uint32_t sample_rate = 0;
+	uint32_t channels = 0;
+	uint64_t format_generation = 0;
+	switch_bool_t ring_consistent = SWITCH_FALSE;
+
 	if (!buffer || !statistics) {
 		return;
 	}
 
 	memset(statistics, 0, sizeof(*statistics));
-	switch_mutex_lock(buffer->ring_mutex);
-	statistics->queued_bytes = buffer->ring_used_bytes;
-	statistics->capacity_bytes = buffer->ring_capacity_bytes;
-	statistics->sample_rate = buffer->sample_rate;
-	statistics->channels = buffer->channels;
-	statistics->format_generation = buffer->format_generation;
-	switch_mutex_unlock(buffer->ring_mutex);
-
-	switch_mutex_lock(buffer->fallback_mutex);
-	if (switch_atomic_read(&buffer->fallback_ready)) {
-		statistics->fallback_queued_bytes = buffer->fallback_length_bytes;
+	for (attempt = 0; attempt < MWS_CAPTURED_AUDIO_BUFFER_SNAPSHOT_ATTEMPTS;
+			attempt++) {
+		sequence_before = atomic_load_explicit(
+				&buffer->published_ring_sequence,
+				memory_order_seq_cst);
+		if (sequence_before & 1) {
+			continue;
+		}
+		queued_bytes = atomic_load_explicit(
+				&buffer->published_ring_used_bytes,
+				memory_order_relaxed);
+		capacity_bytes = atomic_load_explicit(
+				&buffer->published_ring_capacity_bytes,
+				memory_order_relaxed);
+		sample_rate = atomic_load_explicit(
+				&buffer->published_sample_rate,
+				memory_order_relaxed);
+		channels = atomic_load_explicit(
+				&buffer->published_channels,
+				memory_order_relaxed);
+		format_generation = atomic_load_explicit(
+				&buffer->published_format_generation,
+				memory_order_relaxed);
+		atomic_thread_fence(memory_order_seq_cst);
+		sequence_after = atomic_load_explicit(
+				&buffer->published_ring_sequence,
+				memory_order_seq_cst);
+		if (sequence_before == sequence_after) {
+			ring_consistent = SWITCH_TRUE;
+			break;
+		}
 	}
-	switch_mutex_unlock(buffer->fallback_mutex);
+	if (!ring_consistent) {
+		queued_bytes = atomic_load_explicit(
+				&buffer->published_ring_used_bytes,
+				memory_order_relaxed);
+		capacity_bytes = atomic_load_explicit(
+				&buffer->published_ring_capacity_bytes,
+				memory_order_relaxed);
+		sample_rate = atomic_load_explicit(
+				&buffer->published_sample_rate,
+				memory_order_relaxed);
+		channels = atomic_load_explicit(
+				&buffer->published_channels,
+				memory_order_relaxed);
+		format_generation = atomic_load_explicit(
+				&buffer->published_format_generation,
+				memory_order_relaxed);
+		if (queued_bytes > capacity_bytes) {
+			queued_bytes = capacity_bytes;
+		}
+	}
+	statistics->queued_bytes = queued_bytes;
+	statistics->capacity_bytes = capacity_bytes;
+	statistics->sample_rate = sample_rate;
+	statistics->channels = channels;
+	statistics->format_generation = format_generation;
+	statistics->fallback_queued_bytes = atomic_load_explicit(
+			&buffer->published_fallback_queued_bytes,
+			memory_order_acquire);
 
 	statistics->drop_events = atomic_load_explicit(
 			&buffer->drop_event_count,

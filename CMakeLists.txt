@@ -1,10 +1,37 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(mod_websocket_stream VERSION 0.0.4 LANGUAGES C)
+project(mod_websocket_stream VERSION 0.1.0 LANGUAGES C)
 
 include(CTest)
 
 option(MWS_WARNINGS_AS_ERRORS "Treat this module's compiler warnings as errors" OFF)
+option(MWS_INSTALL_CONFIG "Install default websocket_stream.conf.xml when absent" ON)
+set(MWS_SANITIZER "NONE" CACHE STRING
+    "Sanitizer configuration: NONE, ASAN_UBSAN, or TSAN")
+set_property(CACHE MWS_SANITIZER PROPERTY STRINGS NONE ASAN_UBSAN TSAN)
+
+set(MWS_SANITIZER_COMPILE_OPTIONS "")
+set(MWS_SANITIZER_LINK_OPTIONS "")
+if(MWS_SANITIZER STREQUAL "ASAN_UBSAN")
+    list(APPEND MWS_SANITIZER_COMPILE_OPTIONS
+        -fsanitize=address,undefined
+        -fno-omit-frame-pointer
+    )
+    list(APPEND MWS_SANITIZER_LINK_OPTIONS
+        -fsanitize=address,undefined
+    )
+elseif(MWS_SANITIZER STREQUAL "TSAN")
+    list(APPEND MWS_SANITIZER_COMPILE_OPTIONS
+        -fsanitize=thread
+        -fno-omit-frame-pointer
+    )
+    list(APPEND MWS_SANITIZER_LINK_OPTIONS
+        -fsanitize=thread
+    )
+elseif(NOT MWS_SANITIZER STREQUAL "NONE")
+    message(FATAL_ERROR
+        "Unsupported MWS_SANITIZER='${MWS_SANITIZER}'. Expected NONE, ASAN_UBSAN, or TSAN.")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -46,82 +73,66 @@ pkg_check_modules(SPEEXDSP REQUIRED IMPORTED_TARGET speexdsp>=1.2)
 pkg_get_variable(FREESWITCH_MODULE_DIR freeswitch modulesdir)
 pkg_get_variable(FREESWITCH_CONF_DIR freeswitch confdir)
 
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_websocket_stream.c"
-    MWS_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/captured_audio_buffer.c"
-    MWS_CAPTURED_AUDIO_BUFFER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/captured_audio_buffer.h"
-    MWS_CAPTURED_AUDIO_BUFFER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/captured_audio_resampler.c"
-    MWS_CAPTURED_AUDIO_RESAMPLER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/captured_audio_resampler.h"
-    MWS_CAPTURED_AUDIO_RESAMPLER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/bounded_stream.c"
-    MWS_BOUNDED_STREAM_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/bounded_stream.h"
-    MWS_BOUNDED_STREAM_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/freeswitch_command.c"
-    MWS_FREESWITCH_COMMAND_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/freeswitch_command.h"
-    MWS_FREESWITCH_COMMAND_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/http_headers.c"
-    MWS_HTTP_HEADERS_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/http_headers.h"
-    MWS_HTTP_HEADERS_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/resource_limits.h"
-    MWS_RESOURCE_LIMITS_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/resource_limits.c"
-    MWS_RESOURCE_LIMITS_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_rate_controller.c"
-    MWS_PLAYBACK_RATE_CONTROLLER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_rate_controller.h"
-    MWS_PLAYBACK_RATE_CONTROLLER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_timing.c"
-    MWS_PLAYBACK_TIMING_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_timing.h"
-    MWS_PLAYBACK_TIMING_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_audio_buffer.c"
-    MWS_PLAYBACK_AUDIO_BUFFER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_audio_buffer.h"
-    MWS_PLAYBACK_AUDIO_BUFFER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_audio_resampler.c"
-    MWS_PLAYBACK_AUDIO_RESAMPLER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/playback_audio_resampler.h"
-    MWS_PLAYBACK_AUDIO_RESAMPLER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/source_audio_buffer.c"
-    MWS_SOURCE_AUDIO_BUFFER_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/source_audio_buffer.h"
-    MWS_SOURCE_AUDIO_BUFFER_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/websocket_protocol.c"
-    MWS_WEBSOCKET_PROTOCOL_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/websocket_protocol.h"
-    MWS_WEBSOCKET_PROTOCOL_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/websocket_audio_input.c"
-    MWS_WEBSOCKET_AUDIO_INPUT_SOURCE_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/src/websocket_audio_input.h"
-    MWS_WEBSOCKET_AUDIO_INPUT_HEADER_SHA256)
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" MWS_CMAKE_SHA256)
-string(SHA256 MWS_BUILD_SHA256
-    "${MWS_SOURCE_SHA256}:${MWS_BOUNDED_STREAM_SOURCE_SHA256}:${MWS_BOUNDED_STREAM_HEADER_SHA256}:${MWS_CAPTURED_AUDIO_BUFFER_SOURCE_SHA256}:${MWS_CAPTURED_AUDIO_BUFFER_HEADER_SHA256}:${MWS_CAPTURED_AUDIO_RESAMPLER_SOURCE_SHA256}:${MWS_CAPTURED_AUDIO_RESAMPLER_HEADER_SHA256}:${MWS_FREESWITCH_COMMAND_SOURCE_SHA256}:${MWS_FREESWITCH_COMMAND_HEADER_SHA256}:${MWS_HTTP_HEADERS_SOURCE_SHA256}:${MWS_HTTP_HEADERS_HEADER_SHA256}:${MWS_RESOURCE_LIMITS_SOURCE_SHA256}:${MWS_RESOURCE_LIMITS_HEADER_SHA256}:${MWS_PLAYBACK_RATE_CONTROLLER_SOURCE_SHA256}:${MWS_PLAYBACK_RATE_CONTROLLER_HEADER_SHA256}:${MWS_PLAYBACK_TIMING_SOURCE_SHA256}:${MWS_PLAYBACK_TIMING_HEADER_SHA256}:${MWS_PLAYBACK_AUDIO_BUFFER_SOURCE_SHA256}:${MWS_PLAYBACK_AUDIO_BUFFER_HEADER_SHA256}:${MWS_PLAYBACK_AUDIO_RESAMPLER_SOURCE_SHA256}:${MWS_PLAYBACK_AUDIO_RESAMPLER_HEADER_SHA256}:${MWS_SOURCE_AUDIO_BUFFER_SOURCE_SHA256}:${MWS_SOURCE_AUDIO_BUFFER_HEADER_SHA256}:${MWS_WEBSOCKET_AUDIO_INPUT_SOURCE_SHA256}:${MWS_WEBSOCKET_AUDIO_INPUT_HEADER_SHA256}:${MWS_WEBSOCKET_PROTOCOL_SOURCE_SHA256}:${MWS_WEBSOCKET_PROTOCOL_HEADER_SHA256}:${MWS_CMAKE_SHA256}")
-string(SUBSTRING "${MWS_BUILD_SHA256}" 0 12 MWS_BUILD_ID)
-file(WRITE "${CMAKE_BINARY_DIR}/module-build-id" "${MWS_BUILD_ID}\n")
-
-add_library(mod_websocket_stream MODULE
+set(MWS_MODULE_SOURCES
+    src/audio_codec.c
     src/bounded_stream.c
     src/captured_audio_buffer.c
     src/captured_audio_resampler.c
     src/freeswitch_command.c
     src/http_headers.c
+    src/mod_websocket_stream.c
+    src/mws_api.c
+    src/mws_config.c
+    src/mws_events_status.c
+    src/mws_media_bug.c
+    src/mws_registry.c
+    src/mws_transport_worker.c
     src/playback_audio_buffer.c
     src/playback_audio_resampler.c
+    src/playback_marks.c
     src/playback_rate_controller.c
     src/playback_timing.c
     src/resource_limits.c
     src/source_audio_buffer.c
+    src/stream_overrides.c
+    src/transport_timers.c
     src/websocket_audio_input.c
     src/websocket_protocol.c
-    src/mod_websocket_stream.c
 )
+
+set(MWS_MODULE_HEADERS
+    src/audio_codec.h
+    src/bounded_stream.h
+    src/captured_audio_buffer.h
+    src/captured_audio_resampler.h
+    src/freeswitch_command.h
+    src/http_headers.h
+    src/mws_internal.h
+    src/playback_audio_buffer.h
+    src/playback_audio_resampler.h
+    src/playback_marks.h
+    src/playback_rate_controller.h
+    src/playback_timing.h
+    src/resource_limits.h
+    src/source_audio_buffer.h
+    src/stream_overrides.h
+    src/transport_timers.h
+    src/websocket_audio_input.h
+    src/websocket_protocol.h
+)
+
+set(MWS_BUILD_HASH_INPUT "")
+foreach(_mws_hash_file IN LISTS MWS_MODULE_SOURCES MWS_MODULE_HEADERS)
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_mws_hash_file}" _mws_file_sha256)
+    string(APPEND MWS_BUILD_HASH_INPUT "${_mws_hash_file}:${_mws_file_sha256}\n")
+endforeach()
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" _mws_cmake_sha256)
+string(APPEND MWS_BUILD_HASH_INPUT "CMakeLists.txt:${_mws_cmake_sha256}\n")
+string(SHA256 MWS_BUILD_SHA256 "${MWS_BUILD_HASH_INPUT}")
+string(SUBSTRING "${MWS_BUILD_SHA256}" 0 12 MWS_BUILD_ID)
+file(WRITE "${CMAKE_BINARY_DIR}/module-build-id" "${MWS_BUILD_ID}\n")
+
+add_library(mod_websocket_stream MODULE ${MWS_MODULE_SOURCES})
 
 target_link_libraries(mod_websocket_stream PRIVATE
     PkgConfig::FREESWITCH
@@ -136,6 +147,10 @@ target_compile_definitions(mod_websocket_stream PRIVATE
 target_compile_options(mod_websocket_stream PRIVATE
     $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
     $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
+    ${MWS_SANITIZER_COMPILE_OPTIONS}
+)
+target_link_options(mod_websocket_stream PRIVATE
+    ${MWS_SANITIZER_LINK_OPTIONS}
 )
 
 if(BUILD_TESTING AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
@@ -143,220 +158,139 @@ if(BUILD_TESTING AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-    add_executable(test_resource_limits
-        tests/test_resource_limits.c
-        src/resource_limits.c
+    find_package(Threads REQUIRED)
+
+    function(mws_add_unit_test)
+        cmake_parse_arguments(MWS_TEST "" "NAME;TARGET" "SOURCES;LIBS" ${ARGN})
+        add_executable(${MWS_TEST_TARGET} ${MWS_TEST_SOURCES})
+        target_include_directories(${MWS_TEST_TARGET} PRIVATE src)
+        if(MWS_TEST_LIBS)
+            target_link_libraries(${MWS_TEST_TARGET} PRIVATE ${MWS_TEST_LIBS})
+        endif()
+        target_compile_options(${MWS_TEST_TARGET} PRIVATE
+            $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
+            $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
+            ${MWS_SANITIZER_COMPILE_OPTIONS}
+        )
+        target_link_options(${MWS_TEST_TARGET} PRIVATE
+            ${MWS_SANITIZER_LINK_OPTIONS}
+        )
+        add_test(
+            NAME ${MWS_TEST_NAME}
+            COMMAND ${MWS_TEST_TARGET}
+        )
+    endfunction()
+
+    mws_add_unit_test(
+        NAME audio_codec
+        TARGET test_audio_codec
+        SOURCES tests/test_audio_codec.c src/audio_codec.c
+        LIBS m
     )
-    target_include_directories(test_resource_limits PRIVATE src)
-    target_compile_options(test_resource_limits PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME resource_limits
-        COMMAND test_resource_limits
+        TARGET test_resource_limits
+        SOURCES tests/test_resource_limits.c src/resource_limits.c
     )
-
-    add_executable(test_bounded_stream
-        tests/test_bounded_stream.c
-        src/bounded_stream.c
-    )
-    target_include_directories(test_bounded_stream PRIVATE src)
-    target_link_libraries(test_bounded_stream PRIVATE
-        PkgConfig::FREESWITCH
-    )
-    target_compile_options(test_bounded_stream PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME bounded_stream
-        COMMAND test_bounded_stream
+        TARGET test_bounded_stream
+        SOURCES tests/test_bounded_stream.c src/bounded_stream.c
+        LIBS PkgConfig::FREESWITCH
     )
-
-    add_executable(test_captured_audio_resampler
-        tests/test_captured_audio_resampler.c
-        src/captured_audio_resampler.c
-        src/captured_audio_buffer.c
-    )
-    target_include_directories(test_captured_audio_resampler PRIVATE src)
-    target_link_libraries(test_captured_audio_resampler PRIVATE
-        PkgConfig::FREESWITCH
-    )
-    target_compile_options(test_captured_audio_resampler PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME captured_audio_resampler
-        COMMAND test_captured_audio_resampler
+        TARGET test_captured_audio_resampler
+        SOURCES
+            tests/test_captured_audio_resampler.c
+            src/captured_audio_resampler.c
+            src/captured_audio_buffer.c
+        LIBS PkgConfig::FREESWITCH Threads::Threads
     )
-
-    add_executable(test_captured_audio_buffer
-        tests/test_captured_audio_buffer.c
-        src/captured_audio_buffer.c
-    )
-    target_include_directories(test_captured_audio_buffer PRIVATE src)
-    target_link_libraries(test_captured_audio_buffer PRIVATE
-        PkgConfig::FREESWITCH
-    )
-    target_compile_options(test_captured_audio_buffer PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME captured_audio_buffer
-        COMMAND test_captured_audio_buffer
+        TARGET test_captured_audio_buffer
+        SOURCES tests/test_captured_audio_buffer.c src/captured_audio_buffer.c
+        LIBS PkgConfig::FREESWITCH Threads::Threads
     )
-
-    add_executable(test_freeswitch_command
-        tests/test_freeswitch_command.c
-        src/freeswitch_command.c
-    )
-    target_include_directories(test_freeswitch_command PRIVATE src)
-    target_compile_options(test_freeswitch_command PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME freeswitch_command
-        COMMAND test_freeswitch_command
+        TARGET test_freeswitch_command
+        SOURCES tests/test_freeswitch_command.c src/freeswitch_command.c
     )
-
-    add_executable(test_playback_rate_controller
-        tests/test_playback_rate_controller.c
-        src/playback_rate_controller.c
-    )
-    target_include_directories(test_playback_rate_controller PRIVATE src)
-    target_compile_options(test_playback_rate_controller PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME playback_rate_controller
-        COMMAND test_playback_rate_controller
+        TARGET test_playback_rate_controller
+        SOURCES tests/test_playback_rate_controller.c src/playback_rate_controller.c
     )
-
-    add_executable(test_playback_audio_resampler
-        tests/test_playback_audio_resampler.c
-        src/playback_audio_resampler.c
-        src/playback_rate_controller.c
-        src/source_audio_buffer.c
-    )
-    target_include_directories(test_playback_audio_resampler PRIVATE src)
-    target_link_libraries(test_playback_audio_resampler PRIVATE
-        PkgConfig::FREESWITCH
-        PkgConfig::SPEEXDSP
-    )
-    target_compile_options(test_playback_audio_resampler PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME playback_audio_resampler
-        COMMAND test_playback_audio_resampler
+        TARGET test_playback_audio_resampler
+        SOURCES
+            tests/test_playback_audio_resampler.c
+            src/playback_audio_resampler.c
+            src/playback_rate_controller.c
+            src/source_audio_buffer.c
+        LIBS PkgConfig::FREESWITCH PkgConfig::SPEEXDSP
     )
-
-    add_executable(test_playback_timing
-        tests/test_playback_timing.c
-        src/playback_rate_controller.c
-    )
-    target_include_directories(test_playback_timing PRIVATE src)
-    target_compile_options(test_playback_timing PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME playback_timing
-        COMMAND test_playback_timing
+        TARGET test_playback_timing
+        SOURCES tests/test_playback_timing.c src/playback_rate_controller.c
     )
-
-    add_executable(test_playback_timing_diagnostics
-        tests/test_playback_timing_diagnostics.c
-        src/playback_timing.c
-    )
-    target_include_directories(test_playback_timing_diagnostics PRIVATE src)
-    target_compile_options(test_playback_timing_diagnostics PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME playback_timing_diagnostics
-        COMMAND test_playback_timing_diagnostics
+        TARGET test_playback_timing_diagnostics
+        SOURCES tests/test_playback_timing_diagnostics.c src/playback_timing.c
+        LIBS Threads::Threads
     )
-
-    add_executable(test_source_audio_buffer
-        tests/test_source_audio_buffer.c
-        src/source_audio_buffer.c
-    )
-    target_include_directories(test_source_audio_buffer PRIVATE src)
-    target_compile_options(test_source_audio_buffer PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME source_audio_buffer
-        COMMAND test_source_audio_buffer
+        TARGET test_source_audio_buffer
+        SOURCES tests/test_source_audio_buffer.c src/source_audio_buffer.c
     )
-
-    add_executable(test_playback_audio_buffer
-        tests/test_playback_audio_buffer.c
-        src/playback_audio_buffer.c
-    )
-    target_include_directories(test_playback_audio_buffer PRIVATE src)
-    target_compile_options(test_playback_audio_buffer PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME playback_audio_buffer
-        COMMAND test_playback_audio_buffer
+        TARGET test_playback_audio_buffer
+        SOURCES tests/test_playback_audio_buffer.c src/playback_audio_buffer.c
+        LIBS Threads::Threads m
     )
-
-    add_executable(test_websocket_audio_input
-        tests/test_websocket_audio_input.c
-        src/websocket_audio_input.c
-        src/source_audio_buffer.c
+    mws_add_unit_test(
+        NAME playback_marks
+        TARGET test_playback_marks
+        SOURCES tests/test_playback_marks.c src/playback_marks.c
     )
-    target_include_directories(test_websocket_audio_input PRIVATE src)
-    target_link_libraries(test_websocket_audio_input PRIVATE
-        PkgConfig::FREESWITCH
-    )
-    target_compile_options(test_websocket_audio_input PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME websocket_audio_input
-        COMMAND test_websocket_audio_input
+        TARGET test_websocket_audio_input
+        SOURCES
+            tests/test_websocket_audio_input.c
+            src/websocket_audio_input.c
+            src/audio_codec.c
+            src/source_audio_buffer.c
+        LIBS PkgConfig::FREESWITCH
     )
-
-    add_executable(test_websocket_protocol
-        tests/test_websocket_protocol.c
-        src/websocket_protocol.c
-    )
-    target_include_directories(test_websocket_protocol PRIVATE src)
-    target_compile_options(test_websocket_protocol PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME websocket_protocol
-        COMMAND test_websocket_protocol
+        TARGET test_websocket_protocol
+        SOURCES tests/test_websocket_protocol.c src/websocket_protocol.c
     )
-
-    add_executable(test_http_headers
-        tests/test_http_headers.c
-        src/http_headers.c
-    )
-    target_include_directories(test_http_headers PRIVATE src)
-    target_compile_options(test_http_headers PRIVATE
-        $<$<C_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra;-Wpedantic>
-        $<$<BOOL:${MWS_WARNINGS_AS_ERRORS}>:-Werror>
-    )
-    add_test(
+    mws_add_unit_test(
         NAME http_headers
-        COMMAND test_http_headers
+        TARGET test_http_headers
+        SOURCES tests/test_http_headers.c src/http_headers.c
+    )
+    mws_add_unit_test(
+        NAME transport_timers
+        TARGET test_transport_timers
+        SOURCES tests/test_transport_timers.c src/transport_timers.c
+        LIBS PkgConfig::LIBCURL Threads::Threads
+    )
+    mws_add_unit_test(
+        NAME stream_overrides
+        TARGET test_stream_overrides
+        SOURCES tests/test_stream_overrides.c src/stream_overrides.c
+        LIBS PkgConfig::LIBCURL
     )
 endif()
 
@@ -373,10 +307,24 @@ endif()
 install(TARGETS mod_websocket_stream
     LIBRARY DESTINATION "${FREESWITCH_MODULE_DIR}"
 )
-install(
-    FILES conf/autoload_configs/websocket_stream.conf.xml
-    DESTINATION "${FREESWITCH_CONF_DIR}/autoload_configs"
-)
+if(MWS_INSTALL_CONFIG)
+    if(NOT FREESWITCH_CONF_DIR)
+        message(FATAL_ERROR "The freeswitch pkg-config file has no confdir variable")
+    endif()
+    install(CODE "
+        set(_mws_conf_dir \"${FREESWITCH_CONF_DIR}/autoload_configs\")
+        set(_mws_dest_file \"\$ENV{DESTDIR}\${_mws_conf_dir}/websocket_stream.conf.xml\")
+        if(EXISTS \"\${_mws_dest_file}\")
+            message(STATUS \"Preserving existing configuration: \${_mws_dest_file}\")
+        else()
+            file(INSTALL
+                DESTINATION \"\${_mws_conf_dir}\"
+                TYPE FILE
+                FILES \"${CMAKE_CURRENT_SOURCE_DIR}/conf/autoload_configs/websocket_stream.conf.xml\"
+            )
+        endif()
+    ")
+endif()
 message(STATUS "FreeSWITCH version: ${FREESWITCH_VERSION}")
 message(STATUS "FreeSWITCH module directory: ${FREESWITCH_MODULE_DIR}")
 message(STATUS "libcurl version: ${LIBCURL_VERSION}")

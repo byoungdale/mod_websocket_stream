@@ -42,6 +42,7 @@ typedef struct {
 	uint32_t output_capacity_bytes;
 	SpeexResamplerState *speex_resampler;
 	uint32_t source_sample_rate;
+	uint32_t channels;
 	uint32_t minimum_playback_sample_rate;
 	uint32_t maximum_playback_sample_rate;
 	uint64_t playback_format_generation;
@@ -69,6 +70,20 @@ switch_status_t mws_playback_audio_resampler_initialize(
 		uint8_t *output_buffer,
 		uint32_t output_capacity_bytes,
 		uint32_t source_sample_rate,
+		uint32_t minimum_playback_sample_rate,
+		uint32_t maximum_playback_sample_rate,
+		uint64_t target_queue_us,
+		uint64_t rate_update_interval_us,
+		const char *session_uuid);
+
+switch_status_t mws_playback_audio_resampler_initialize_channels(
+		mws_playback_audio_resampler_t *resampler,
+		uint8_t *source_buffer,
+		uint32_t source_capacity_bytes,
+		uint8_t *output_buffer,
+		uint32_t output_capacity_bytes,
+		uint32_t source_sample_rate,
+		uint32_t channels,
 		uint32_t minimum_playback_sample_rate,
 		uint32_t maximum_playback_sample_rate,
 		uint64_t target_queue_us,

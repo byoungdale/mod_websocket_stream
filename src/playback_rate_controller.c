@@ -1,5 +1,7 @@
 #include "playback_rate_controller.h"
 
+#include <limits.h>
+
 #define MWS_PLAYBACK_RATE_FILTER_WEIGHT 8
 #define MWS_PLAYBACK_RATE_DEADBAND_US 5000
 #define MWS_PLAYBACK_RATE_PROPORTIONAL_DIVISOR 10
@@ -76,8 +78,11 @@ int32_t mws_playback_rate_controller_update(
 			MWS_PLAYBACK_RATE_FILTER_WEIGHT;
 	queue_error_us = controller->filtered_queue_us -
 			controller->target_queue_us;
-	if (queue_error_us > -MWS_PLAYBACK_RATE_DEADBAND_US &&
-			queue_error_us < MWS_PLAYBACK_RATE_DEADBAND_US) {
+	if (queue_error_us >= MWS_PLAYBACK_RATE_DEADBAND_US) {
+		queue_error_us -= MWS_PLAYBACK_RATE_DEADBAND_US;
+	} else if (queue_error_us <= -MWS_PLAYBACK_RATE_DEADBAND_US) {
+		queue_error_us += MWS_PLAYBACK_RATE_DEADBAND_US;
+	} else {
 		queue_error_us = 0;
 	}
 
@@ -142,7 +147,14 @@ void mws_playback_rate_controller_observe_queue(
 {
 	/* Average across the control interval so frame batches are not mistaken
 	 * for sustained clock drift. */
-	controller->queued_audio_total_us += queued_audio_us;
+	if (controller->queue_observation_count == UINT32_MAX) {
+		return;
+	}
+	if (queued_audio_us > UINT64_MAX - controller->queued_audio_total_us) {
+		controller->queued_audio_total_us = UINT64_MAX;
+	} else {
+		controller->queued_audio_total_us += queued_audio_us;
+	}
 	controller->queue_observation_count++;
 }
 
@@ -159,6 +171,9 @@ int32_t mws_playback_rate_controller_update_from_observations(
 			controller->queue_observation_count;
 	controller->queued_audio_total_us = 0;
 	controller->queue_observation_count = 0;
+	if (average_queued_audio_us > (uint64_t) INT64_MAX) {
+		average_queued_audio_us = (uint64_t) INT64_MAX;
+	}
 
 	return mws_playback_rate_controller_update(
 			controller,
@@ -169,12 +184,25 @@ static uint64_t sample_count_to_duration_us(
 		uint64_t sample_count,
 		uint32_t sample_rate)
 {
+	uint64_t whole_seconds;
+	uint64_t whole_us;
+	uint64_t remainder_us;
+
 	if (!sample_rate) {
 		return 0;
 	}
 
-	return sample_count / sample_rate * 1000000 +
-			(sample_count % sample_rate) * 1000000 / sample_rate;
+	whole_seconds = sample_count / sample_rate;
+	if (whole_seconds > UINT64_MAX / 1000000ULL) {
+		return UINT64_MAX;
+	}
+	whole_us = whole_seconds * 1000000ULL;
+	remainder_us = (sample_count % sample_rate) * 1000000ULL / sample_rate;
+	if (remainder_us > UINT64_MAX - whole_us) {
+		return UINT64_MAX;
+	}
+
+	return whole_us + remainder_us;
 }
 
 uint64_t mws_playback_queued_duration_us(
@@ -183,10 +211,16 @@ uint64_t mws_playback_queued_duration_us(
 		uint64_t playback_sample_count,
 		uint32_t playback_sample_rate)
 {
-	return sample_count_to_duration_us(
-				source_sample_count,
-				source_sample_rate) +
-			sample_count_to_duration_us(
-				playback_sample_count,
-				playback_sample_rate);
+	uint64_t source_us = sample_count_to_duration_us(
+			source_sample_count,
+			source_sample_rate);
+	uint64_t playback_us = sample_count_to_duration_us(
+			playback_sample_count,
+			playback_sample_rate);
+
+	if (playback_us > UINT64_MAX - source_us) {
+		return UINT64_MAX;
+	}
+
+	return source_us + playback_us;
 }

@@ -5,12 +5,14 @@ WebSocket server.
 
 It supports:
 
-- Sending read, write, mixed-mono, or stereo channel audio.
-- Receiving audio from the WebSocket and adding it to either side of a channel.
-- Multiple independent streams on one channel.
-- Automatic reconnection after unexpected connection failures.
+- Sending read, write, mixed-mono, or stereo channel audio (or `none` for receive/control-only streams).
+- Receiving mono or stereo audio from the WebSocket and mixing, replacing, or ducking it onto either side of a channel (or `none` for send-only streams).
+- `l16` (signed 16-bit PCM) and G.711 `mulaw`/`alaw` encodings, with independent outbound and inbound sample rates.
+- Playback `mark` completion events, `flush` for short utterances, and a dynamically growing burst buffer.
+- Multiple independent streams on one channel, with per-stream `{key=val,...}<url>` overrides.
+- Automatic reconnection, dead-peer keepalive, and opt-in caller DTMF forwarding.
 - Per-stream status, statistics, and lifecycle events.
-- Configured or per-channel HTTP request headers.
+- Configured, per-channel, or per-stream HTTP request headers, TLS/mTLS, proxy, URL query redaction, and host allowlisting.
 
 The module does not provide speech recognition, text-to-speech, or an agent
 protocol. Those are handled by the WebSocket service.
@@ -86,13 +88,27 @@ Omitted settings use these defaults:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `sample-rate` | `16000` | WebSocket audio sample rate. Accepts 8000 through 48000 Hz. |
-| `channel-to-websocket` | `read` | Audio FreeSWITCH sends: `read`, `write`, `mixed`, or `stereo`. |
-| `websocket-to-channel` | `write` | Where received audio enters the channel: `write` or `read`. |
+| `encoding` | `l16` | Wire audio format: `l16` (signed 16-bit LE PCM), `mulaw` (PCMU), or `alaw` (PCMA). G.711 encodings default `sample-rate` to `8000` Hz when `sample-rate` is omitted. |
+| `sample-rate` | `16000` | Shared default WebSocket audio sample rate. Accepts 8000 through 48000 Hz. |
+| `outbound-sample-rate` | `0` | Optional channel-to-WebSocket sample rate (`0` inherits `sample-rate`). |
+| `inbound-sample-rate` | `0` | Optional WebSocket-to-channel sample rate (`0` inherits `sample-rate`). |
+| `inbound-channels` | `1` | Inbound WebSocket playback channel count: `1` (mono) or `2` (stereo). |
+| `channel-to-websocket` | `read` | Audio FreeSWITCH sends: `read`, `write`, `mixed`, `stereo`, or `none`. |
+| `websocket-to-channel` | `write` | Where received audio enters the channel: `write`, `read`, or `none`. |
+| `websocket-to-channel-mode` | `mix` | How received audio combines with existing channel audio: `mix`, `replace`, or `duck`. |
+| `playback-duck-db` | `-12` | Attenuation in dB (`-60` to `0`) applied to existing channel audio in `duck` mode. |
+| `playback-buffer-ms` | `30000` | Maximum inbound source queue duration (`200`–`120000` ms, allocated on demand in 4 KB chunks). |
+| `playback-overflow-policy` | `drop_oldest` | What to drop if `playback-buffer-ms` fills: `drop_oldest` or `drop_newest`. |
+| `playback-flush-idle-ms` | `50` | Flush buffered audio shorter than the 60 ms start threshold after this idle gap. Use `0` to disable. |
 | `reconnect-attempts` | `5` | Retries after an unexpected connection failure. Use `0` to disable. |
 | `reconnect-delay-ms` | `1000` | Initial retry delay. It doubles on each attempt, up to 30 seconds. |
+| `connect-timeout-ms` | `5000` | WebSocket connect/handshake timeout (`100`–`60000` ms). |
+| `tcp-keepalive` | `true` | Enable OS TCP keepalive probes (30 s idle, 10 s interval). |
+| `ping-interval-ms` | `0` | Idle WebSocket PING interval (`0`–`300000` ms). Use `0` to disable application PING frames. |
+| `pong-timeout-ms` | `10000` | Fail the connection if no PONG or inbound frame arrives within this window after a PING (`500`–`60000` ms). |
 | `statistics-interval-ms` | `10000` | Statistics event interval. Use `0` to disable statistics events. |
 | `transport-workers` | `0` (automatic) | Transport threads. Automatic uses half the detected CPUs, capped at 8. Explicit range: 1–32. Requires a module reload. |
+| `api-command-workers` | `2` | Worker threads executing WebSocket FreeSWITCH API commands. Explicit range: 1–16. Requires a module reload. |
 | `maximum-streams` | `256` | Streams allowed across FreeSWITCH. |
 | `maximum-streams-per-channel` | `16` | Streams allowed on one call. |
 | `maximum-http-headers` | `64` | Headers allowed on one WebSocket request. |
@@ -101,7 +117,16 @@ Omitted settings use these defaults:
 | `maximum-start-variable-bytes` | `32768` | Total size of those variables. |
 | `maximum-start-message-bytes` | `65536` | Size of the start message. |
 | `maximum-api-response-bytes` | `65536` | Size of an API response returned over WebSocket. Minimum: 256. |
-| `api-commands` | `true` | Execute plain-text WebSocket messages as FreeSWITCH API commands. JSON messages and `clear` work either way. |
+| `api-commands` | `true` | Execute plain-text WebSocket messages as FreeSWITCH API commands. JSON messages work either way. |
+| `forward-dtmf` | `false` | Forward received caller DTMF digits over the WebSocket as JSON `dtmf` events. |
+| `tls-ca-file` | *(empty)* | Path to a PEM CA bundle for TLS verification. |
+| `tls-ca-path` | *(empty)* | Path to a directory of PEM CA certificates. |
+| `tls-client-cert` | *(empty)* | Path to a client certificate for mTLS. |
+| `tls-client-key` | *(empty)* | Path to the client private key for mTLS. |
+| `proxy` | *(empty)* | Outbound proxy URL. Set to `""` or `none` to disable environment `http_proxy`/`all_proxy` inheritance. |
+| `redact-url-query` | `false` | Strip query strings, fragments, and userinfo from URLs in logs, status output, and error events. |
+| `require-tls` | `false` | Reject `ws://` URLs at start time and allow `wss://` only. |
+| `allowed-hosts` | *(empty)* | Global XML-only comma-separated allowlist of exact hostnames, `*.example.com` wildcards, IP literals, or IPv4/IPv6 CIDRs. Empty allows all hosts. |
 
 For `channel-to-websocket`:
 
@@ -109,12 +134,47 @@ For `channel-to-websocket`:
 - `write` is audio FreeSWITCH is sending toward the remote side.
 - `mixed` combines read and write audio into mono.
 - `stereo` sends read audio on the left and write audio on the right.
+- `none` disables outbound audio capture and skips capture buffer/resampler allocation.
 
 For `websocket-to-channel`:
 
 - `write` sends WebSocket audio toward the channel's remote device or service.
 - `read` makes WebSocket audio look like audio arriving from that remote side,
   so a bridge, conference, or other FreeSWITCH application receives it.
+- `none` disables inbound playback and skips playback buffer/resampler allocation.
+
+### Per-stream overrides
+
+Any stream started from the dialplan or `uuid_websocket_stream start` can
+override XML defaults using FreeSWITCH bracket syntax or `websocket_stream_<key>`
+channel variables. Precedence is:
+
+```text
+{key=val,...}<url>  >  websocket_stream_<key> channel variable  >  XML default
+```
+
+```xml
+<action application="websocket_stream"
+        data="{encoding=mulaw,websocket_to_channel=none,websocket_stream_header_Authorization=Bearer tok}wss://example.com/listen"/>
+```
+
+Option names use underscores (`sample_rate`, `outbound_sample_rate`,
+`inbound_sample_rate`, `encoding`, `inbound_channels`, `channel_to_websocket`,
+`websocket_to_channel`, `websocket_to_channel_mode`, `playback_duck_db`,
+`playback_buffer_ms`, `playback_overflow_policy`, `playback_flush_idle_ms`,
+`reconnect_attempts`, `reconnect_delay_ms`, `connect_timeout_ms`,
+`tcp_keepalive`, `ping_interval_ms`, `pong_timeout_ms`,
+`statistics_interval_ms`, `api_commands`, `forward_dtmf`, `redact_url_query`,
+`require_tls`, `tls_ca_file`, `tls_ca_path`, `tls_client_cert`,
+`tls_client_key`, `proxy`, and per-stream `websocket_stream_header_<Name>`).
+Unknown keys fail start synchronously.
+
+Security policies only narrow per stream:
+
+- `api_commands` cannot be enabled when XML `api-commands` is `false`.
+- `redact_url_query` and `require_tls` cannot be disabled when XML enables them.
+- `allowed-hosts` is XML-only, and when it is set, non-empty per-stream `proxy`
+  overrides are rejected (only `""` or `none` is allowed).
 
 Add static HTTP headers to the same `websocket_stream.conf.xml` file, after
 `</settings>`:
@@ -166,6 +226,17 @@ Start the stream from the dialplan by passing its WebSocket URL:
 The continuous silence supplies write-side media frames for a standalone call
 receiving audio from the WebSocket. A bridged call or another application that
 already produces write frames may not need it.
+
+For standalone voice-bot calls, `websocket_stream_session` combines both steps:
+it starts the stream, feeds silence while the stream is active, and returns to
+the dialplan when the stream ends so subsequent actions can run:
+
+```xml
+<action application="answer"/>
+<action application="websocket_stream_session"
+        data="ws://127.0.0.1:8765/stream"/>
+<action application="transfer" data="fallback XML default"/>
+```
 
 An ESL controller can start the same stream on an existing live channel. The
 channel must have established media; answered channels parked in `park` or
@@ -220,12 +291,14 @@ that WebSocket.
 
 The first WebSocket message is JSON. It contains `stream_id`, `channel_uuid`,
 `api_commands` (whether plain-text API commands are accepted on this stream),
-the audio format and directions, and a snapshot of the channel variables.
-Variables used as WebSocket HTTP headers are excluded from that snapshot.
+`forward_dtmf`, the audio encoding/rates/channels/directions, and a snapshot of
+the channel variables. Variables used as WebSocket HTTP headers are excluded
+from that snapshot.
 
-- FreeSWITCH sends signed 16-bit little-endian PCM in binary WebSocket messages.
-- Binary messages received from the server are mono PCM at the configured sample
-  rate.
+- FreeSWITCH sends binary WebSocket frames in the configured encoding (`l16`
+  signed 16-bit LE PCM, `mulaw`, or `alaw`) at the outbound sample rate.
+- Binary messages received from the server are decoded using the configured
+  encoding, inbound sample rate, and `inbound_channels` (`1` or `2`).
 - Text beginning with `{` is a JSON message (see below). JSON messages are
   always accepted.
 - Any other text is executed as a native FreeSWITCH API command when API
@@ -241,13 +314,24 @@ letters, digits, or `_ - . :` characters. Messages, like API commands, are
 limited to 4096 bytes.
 
 - `{"event":"clear"}` discards WebSocket audio already queued for playback on
-  this stream (barge-in). Audio sent after it is played normally. It sends no
-  reply.
+  this stream (barge-in) and silently drops any pending marks. Audio sent after
+  it plays normally. It sends no reply.
+- `{"event":"flush"}` immediately flushes queued playback audio shorter than
+  the 60 ms start threshold so short utterances ("yes", "no") play without
+  waiting for `playback-flush-idle-ms`. It sends no reply.
+- `{"event":"mark","name":"turn-1"}` queues a completion marker at the current
+  point in the inbound audio stream (up to 64 pending marks per stream; `name`
+  is up to 128 bytes) and flushes any short trailing audio before it. Once all
+  audio preceding the mark has been played to the channel, FreeSWITCH sends
+  `{"event":"mark","stream_id":"...","name":"turn-1"}`.
 - Any other event is fired as a `mod_websocket_stream::message` FreeSWITCH
   event. Its body is the JSON text exactly as received, so the contract between
   the WebSocket server and the application consuming the event is entirely
   yours. Nothing is sent back on success.
-- `start`, `stop`, `error`, and `mark` are reserved for the module and rejected.
+- `start`, `stop`, and `error` are reserved for the module and rejected as
+  inbound messages.
+- When `forward-dtmf` is enabled, FreeSWITCH sends caller DTMF digits directly
+  as `{"event":"dtmf","stream_id":"...","digit":"1","duration":160}`.
 
 ```json
 {"event": "transfer_requested", "target": "sales", "reason": "billing"}
@@ -260,7 +344,7 @@ A rejected JSON message is answered with a JSON error, for example:
 ```
 
 The `error` values are `invalid_message`, `invalid_event`, `reserved_event`,
-`message_too_large`, and `event_failed`.
+`invalid_mark`, `mark_queue_full`, `message_too_large`, and `event_failed`.
 
 ### Stop message
 
@@ -335,6 +419,7 @@ fs_cli -x "websocket_stream status"
 fs_cli -x "websocket_stream status json"
 
 fs_cli -x "uuid_websocket_stream <channel-uuid> status json"
+fs_cli -x "uuid_websocket_stream <channel-uuid> status all json"
 fs_cli -x "uuid_websocket_stream <channel-uuid> status <stream-id> json"
 
 fs_cli -x "uuid_websocket_stream <channel-uuid> start <ws-url>"
@@ -342,6 +427,7 @@ fs_cli -x "uuid_websocket_stream <channel-uuid> stop <stream-id>"
 fs_cli -x "uuid_websocket_stream <channel-uuid> stop all"
 
 fs_cli -x "uuid_websocket_stream <channel-uuid> clear"
+fs_cli -x "uuid_websocket_stream <channel-uuid> clear all"
 fs_cli -x "uuid_websocket_stream <channel-uuid> clear <stream-id>"
 
 fs_cli -x 'uuid_websocket_stream <channel-uuid> send {"event":"hello"}'
